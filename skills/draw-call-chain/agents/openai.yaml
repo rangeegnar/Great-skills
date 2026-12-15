@@ -1,0 +1,3 @@
+interface:
+  display_name: "调用链流程图"
+  short_description: "把编号调用链笔记画成独立 HTML 流程图和可插入 Typora 的 SVG"

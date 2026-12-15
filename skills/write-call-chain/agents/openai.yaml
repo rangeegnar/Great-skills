@@ -1,0 +1,5 @@
+interface:
+  display_name: "源码调用链笔记"
+  short_description: "从功能、路由或入口函数追读当前仓库源码，先列调用树，再写编号主流程"
+policy:
+  allow_implicit_invocation: false
