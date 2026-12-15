@@ -1,21 +1,24 @@
-# Greate Skills
+# Great Skills
 
-从一条路由或一个函数出发，先把源码里的执行顺序写清楚，再画成能对照编号阅读的流程图。
+这里收录了三个技能。你可以从路由或函数出发，梳理调用链并绘制流程图，也可以对照指定版本的原文翻译技术文档、校订术语。
 
 | 技能 | 输入 | 输出 |
 | --- | --- | --- |
 | [write-call-chain](skills/write-call-chain/SKILL.md) | 功能、路由或入口函数 | 中文调用树、带层级编号的主流程 |
 | [draw-call-chain](skills/draw-call-chain/SKILL.md) | 编号笔记或 Mermaid 大纲 | 离线 HTML、可嵌入 Markdown 的 SVG |
+| [technical-doc-translation](skills/technical-doc-translation/SKILL.md) | 技术文档或已有译文、目标语言、参考版本（可选） | 术语统一、保留代码和链接结构的译文或校订稿 |
 
 ## 安装
 
-克隆仓库后，将 `skills/` 下的两个目录完整复制到用户目录的 `.agents/skills/` 下，保留配套示例。已有同名技能时先备份。
+克隆仓库后，按需将 `skills/` 下的技能目录完整复制到用户目录的 `.agents/skills/` 下，保留配套示例。已有同名技能时先备份。
 
 ```sh
-git clone https://github.com/rangeegnar/call-chain-skills.git
+git clone https://github.com/rangeegnar/Great-skills.git
 ```
 
 ## 在项目里使用
+
+### 梳理调用链并绘图
 
 写笔记时请显式输入 `@write-call-chain`。例如，在有流式响应接口的项目中：
 
@@ -33,7 +36,19 @@ git clone https://github.com/rangeegnar/call-chain-skills.git
 
 在同目录的 Markdown 中插入 `![调用链](./flow.svg)`。
 
-## 示例
+### 翻译与校订技术文档
+
+```text
+@technical-doc-translation 把 docs/deployment.md 翻译成中文，另存为 docs/zh/deployment.md。
+保留命令、配置键和 API 路径，检查新目录下的相对链接是否有效。
+```
+
+```text
+@technical-doc-translation 对照当前提交的英文原文，校订 docs/zh/ 下的译文。
+重点核对超时和重试条件，统一 checkpoint 和 checkpointer 的写法，保留已有的中文补充。
+```
+
+## 调用链示例
 
 - [OpenSandbox 创建沙箱：调用树与主流程](skills/write-call-chain/references/opensandbox-create.md)
 - Gateway SSE：[调用链笔记](skills/write-call-chain/references/gateway-sse.md) · [绘图输入](skills/draw-call-chain/references/gateway-sse-input.md) · [HTML 示例](skills/draw-call-chain/assets/gateway-sse-example.html)（下载后用浏览器打开）
