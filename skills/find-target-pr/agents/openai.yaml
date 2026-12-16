@@ -1,0 +1,4 @@
+interface:
+  display_name: "寻找目标pr"
+  short_description: "先排除与现有 PR 冲突的选题，再优先推荐核心链路中容易合入的改动"
+  default_prompt: "用 $find-target-pr 在当前仓库找 3 个不与现有 PR 撞车的新 PR 选题。"

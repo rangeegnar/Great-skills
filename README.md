@@ -1,12 +1,13 @@
 # Great Skills
 
-这里收录了三个技能。你可以从路由或函数出发，梳理调用链并绘制流程图，也可以对照指定版本的原文翻译技术文档、校订术语。
+这里收录了四个技能。你可以筛选不与现有 PR 重复的贡献选题。也可以从路由或函数出发，梳理调用链并绘制流程图，或对照指定版本的原文翻译技术文档、校订术语。
 
 | 技能 | 输入 | 输出 |
 | --- | --- | --- |
 | [write-call-chain](skills/write-call-chain/SKILL.md) | 功能、路由或入口函数 | 中文调用树、带层级编号的主流程 |
 | [draw-call-chain](skills/draw-call-chain/SKILL.md) | 编号笔记或 Mermaid 大纲 | 离线 HTML、可嵌入 Markdown 的 SVG |
 | [technical-doc-translation](skills/technical-doc-translation/SKILL.md) | 技术文档或已有译文、目标语言、参考版本（可选） | 术语统一、保留代码和链接结构的译文或校订稿 |
+| [find-target-pr](skills/find-target-pr/SKILL.md) | 目标仓库、数量、链路（可选） | PR 选题、查重证据和八维质量评价（1–10 分） |
 
 ## 安装
 
