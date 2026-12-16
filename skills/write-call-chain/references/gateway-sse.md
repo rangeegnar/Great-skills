@@ -2,29 +2,33 @@
 
 按用户提供的笔记整理的写法示例，用来校准并发、流式响应和恢复流程的详略。
 
-## 1. 调用树
+## 1. 调用链
 
 ```text
-POST /api/threads/{thread_id}/runs/stream
-└── stream_run()
-    ├── start_run() → start_run_reporting_reuse()
-    │   ├── 组装 RunContext、graph_input 和 config
-    │   └── goal_thread_lock(thread_id)
-    │       ├── start_producer_lease() → admit_run()
-    │       ├── 幂等命中 → 返回旧 record，复用原有流
-    │       └── 新 run → create_task(worker)             调度 3.B
-    ├── 3.A StreamingResponse → sse_consumer()
-    │   └── bridge.subscribe(run_id)                     从 Redis Stream 读
-    │       ├── 普通事件 → 格式化成 SSE，逐帧发送
-    │       └── END_SENTINEL → SSE end，结束响应
-    └── 3.B 事件循环执行已调度的 worker
-        ├── 等线程元数据、取消信号或超时
-        └── run_agent()
-            ├── 组装 agent，绑定 journal
-            ├── _stream_once() → agent.astream()
-            │   └── bridge.publish(run_id, ...)           写入同一条 Redis Stream
-            ├── detect_pending_pause() → 继续下一轮或结束本次 run
-            └── finalize() → 写入日志和状态 → publish_end() → 释放租约
+1. POST /api/threads/{thread_id}/runs/stream               Gateway 收到流式运行请求
+    1.1 stream_run()                                       获取流式输出通道和运行管理器
+        1.1.1 start_run() → start_run_reporting_reuse()    创建运行记录，或复用已有记录
+            1.  RunContext、graph_input、config            组装运行上下文、图输入和配置
+            2.  goal_thread_lock(thread_id)                串行处理同一会话的准入请求
+                2.1 start_producer_lease() → admit_run()   登记生产者租约并判断是否复用
+                2.2 幂等命中 → 返回旧 record               订阅原有流，不再启动新 worker
+                2.3 新 run → create_task(worker)           把 worker 交给同一事件循环调度
+
+        1.1.2 StreamingResponse → sse_consumer()           响应侧逐帧发送 SSE，与新 worker 交错执行
+            1.  bridge.subscribe(run_id)                   从该 run 对应的 Redis Stream 读取事件
+                1.1 普通事件 → format_sse()                格式化为 SSE 并发送给客户端
+                1.2 END_SENTINEL → SSE end                 发出结束事件，结束本次响应
+
+        1.1.3 事件循环执行已调度的 worker                  生产侧只在新建 run 时启动
+            1.  等线程元数据、取消信号或超时               以最先发生的结果为准
+            2.  run_agent()                                运行图并管理本次 run 的收尾
+                2.1 组装 agent，绑定 journal               由回调记录模型和工具事件
+                2.2 _stream_once() → agent.astream()       执行一轮图，逐次取出事件
+                    2.2.1 bridge.publish(run_id, ...)      把事件写入响应侧订阅的 Redis Stream
+                2.3 detect_pending_pause()                 判断继续下一轮还是结束本次 run
+                2.4 finalize()                             写入日志和状态，结束事件流并清理资源
+                    2.4.1 journal.flush()                  将剩余日志写入 run_events，再持久化运行状态
+                    2.4.2 publish_end()                    通知响应侧结束 SSE，随后释放生产者租约
 ```
 
 ## 2. 主流程

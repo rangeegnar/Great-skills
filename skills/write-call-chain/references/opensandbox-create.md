@@ -2,47 +2,48 @@
 
 以下示例按 OpenSandbox 提交 `6e6af7f01` 追读。假设使用 Linux Docker、bridge 网络、execd 作为 PID 1，未启用 egress forward。容器内启动过程按同版本的 execd 源码展开。
 
-## 1. 调用树
+## 1. 调用链
 
 ```text
-POST /v1/sandboxes
-├── HTTP 中间件 → CreateSandboxRequest
-├── lifecycle.create_sandbox()
-│   ├── 校验请求，解析镜像
-│   └── DockerSandboxService.create_sandbox()
-│       ├── 校验 Docker 参数，换算资源限制，等网络检查完成
-│       ├── _prepare_creation_context()
-│       ├── future = loop.create_future()
-│       ├── Thread(target=_run).start()                   Docker 工作线程
-│       │   ├── _validate_volumes()
-│       │   ├── _provision_sandbox()
-│       │   │   ├── _build_labels_and_env()
-│       │   │   ├── _resolve_image_auth() → _ensure_image_available()
-│       │   │   ├── allocate_port_bindings()
-│       │   │   ├── _create_and_start_container()         端口冲突可换端口重试
-│       │   │   │   ├── api.create_container()            主容器，尚未启动
-│       │   │   │   ├── _prepare_sandbox_runtime()
-│       │   │   │   │   ├── _copy_execd_to_container()
-│       │   │   │   │   │   ├── _fetch_execd_archive()
-│       │   │   │   │   │   │   ├── 查平台缓存 → 未命中时加锁再查
-│       │   │   │   │   │   │   ├── 仍未命中 → containers.create() 临时容器
-│       │   │   │   │   │   │   ├── start() → reload()
-│       │   │   │   │   │   │   ├── get_archive() → finally 尝试 remove()
-│       │   │   │   │   │   │   └── 缓存并返回 execd 的 tar 包
-│       │   │   │   │   │   └── put_archive()             写进主容器
-│       │   │   │   │   └── _install_bootstrap_script()，复制其余运行时文件
-│       │   │   │   └── container.start()                 主容器
-│       │   │   │       └── bootstrap.sh → execd --init
-│       │   │   │           ├── server.Serve(listener)    HTTP :44772
-│       │   │   │           └── startup() → sleep infinity → MarkReady()
-│       │   │   ├── finally release_port_bindings()
-│       │   │   ├── _schedule_expiration() → Timer 到期后执行 _expire_sandbox()
-│       │   │   └── return CreateSandboxResponse
-│       │   └── loop.call_soon_threadsafe(...)            提交结果或异常
-│       └── await future                                  请求协程等待并恢复
-└── FastAPI 返回响应
-    ├── 成功 → HTTP 202
-    └── 失败 → 按异常返回对应状态码，例如临时容器启动失败返回 HTTP 503
+1. POST /v1/sandboxes                                                            用户请求创建沙箱
+    1.1 HTTP 中间件 → CreateSandboxRequest                                       处理请求并解析、校验请求体
+    1.2 lifecycle.create_sandbox()                                               进入沙箱生命周期路由
+        1.2.1 校验请求，解析镜像                                                 确认创建参数和镜像来源
+        1.2.2 DockerSandboxService.create_sandbox()                              交给 Docker 后端创建沙箱
+            1.  校验 Docker 参数                                                 换算资源限制，等网络检查完成
+            2.  _prepare_creation_context()                                      生成沙箱 ID、创建时间和过期时间
+            3.  future = loop.create_future()                                    让请求协程接收工作线程的结果或异常
+            4.  Thread(target=_run).start()                                      启动 Docker 工作线程，与请求协程并发执行
+                4.1 _validate_volumes()                                          检查挂载目录和 Docker 卷
+                4.2 _provision_sandbox()                                         准备运行环境，创建并启动主容器
+                    4.2.1 _build_labels_and_env()                                生成容器标签和环境变量
+                    4.2.2 _resolve_image_auth() → _ensure_image_available()      解析镜像认证信息，确保镜像可用
+                    4.2.3 allocate_port_bindings()                               预留宿主机端口
+                    4.2.4 _create_and_start_container()                          创建并启动容器，端口冲突时可换端口重试
+                        1.  api.create_container()                               创建主容器，此时尚未启动
+                        2.  _prepare_sandbox_runtime()                           在主容器启动前注入运行时
+                            2.1 _copy_execd_to_container()                       准备并复制 execd 归档
+                                2.1.1 _fetch_execd_archive()                     按目标平台获取 execd 的 tar 包
+                                    1.  查平台缓存                               未命中时加锁再查，命中则直接返回
+                                    2.  containers.create()                      仍未命中时创建临时容器
+                                    3.  start() → reload()                       启动临时容器并刷新状态
+                                    4.  get_archive() → finally 尝试 remove()    提取归档，离开时尝试删除临时容器
+                                    5.  缓存并返回 execd 的 tar 包               将归档交还复制步骤
+                                2.1.2 put_archive()                              把归档写入主容器
+                            2.2 _install_bootstrap_script()                      安装启动脚本，复制其余运行时文件
+                        3.  container.start()                                    启动主容器，不等待 execd 标记就绪
+                            3.1 bootstrap.sh → execd --init                      在主容器内启动 execd
+                                3.1.1 server.Serve(listener)                     在 44772 端口提供 HTTP 服务
+                                3.1.2 startup() → sleep infinity → MarkReady()   启动业务进程并标记就绪
+                    4.2.5 finally release_port_bindings()                        无论成功或失败，都释放端口预留记录
+                    4.2.6 _schedule_expiration()                                 若有过期时间，安排 Timer 到期执行 _expire_sandbox()
+                    4.2.7 return CreateSandboxResponse                           把沙箱创建结果返回工作线程
+                4.3 loop.call_soon_threadsafe(...)                               将结果或异常回调提交给事件循环
+            5.  await future                                                     请求协程等待事件循环写入结果或异常后恢复
+
+    1.3 FastAPI 返回响应                                                         根据路由结果生成 HTTP 响应
+        1.3.1 成功 → HTTP 202                                                    将创建结果序列化为 JSON
+        1.3.2 失败 → 按异常返回对应状态码                                        例如临时容器启动失败返回 HTTP 503
 ```
 
 ## 2. 主流程
