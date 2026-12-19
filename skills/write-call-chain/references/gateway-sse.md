@@ -1,39 +1,45 @@
 # Gateway SSE
 
-按用户提供的笔记整理的写法示例，用来校准并发、流式响应和恢复流程的详略。
+以 RedisStreamBridge 为例，按主流程提炼调用链。入口作背景，不占编号。2.5.6 调度新 worker，3.A 与 3.B 在同一事件循环交错执行；幂等复用时本次请求只走 3.A。
 
-## 1. 调用链
+## 1. 调用树
 
-```text
-1. POST /api/threads/{thread_id}/runs/stream               Gateway 收到流式运行请求
-    1.1 stream_run()                                       获取流式输出通道和运行管理器
-        1.1.1 start_run() → start_run_reporting_reuse()    创建运行记录，或复用已有记录
-            1.  RunContext、graph_input、config            组装运行上下文、图输入和配置
-            2.  goal_thread_lock(thread_id)                串行处理同一会话的准入请求
-                2.1 start_producer_lease() → admit_run()   登记生产者租约并判断是否复用
-                2.2 幂等命中 → 返回旧 record               订阅原有流，不再启动新 worker
-                2.3 新 run → create_task(worker)           把 worker 交给同一事件循环调度
+```python
+POST /api/threads/{thread_id}/runs/stream → stream_run()    Gateway 收到流式运行请求
 
-        1.1.2 StreamingResponse → sse_consumer()           响应侧逐帧发送 SSE，与新 worker 交错执行
-            1.  bridge.subscribe(run_id)                   从该 run 对应的 Redis Stream 读取事件
-                1.1 普通事件 → format_sse()                格式化为 SSE 并发送给客户端
-                1.2 END_SENTINEL → SSE end                 发出结束事件，结束本次响应
-
-        1.1.3 事件循环执行已调度的 worker                  生产侧只在新建 run 时启动
-            1.  等线程元数据、取消信号或超时               以最先发生的结果为准
-            2.  run_agent()                                运行图并管理本次 run 的收尾
-                2.1 组装 agent，绑定 journal               由回调记录模型和工具事件
-                2.2 _stream_once() → agent.astream()       执行一轮图，逐次取出事件
-                    2.2.1 bridge.publish(run_id, ...)      把事件写入响应侧订阅的 Redis Stream
-                2.3 detect_pending_pause()                 判断继续下一轮还是结束本次 run
-                2.4 finalize()                             写入日志和状态，结束事件流并清理资源
-                    2.4.1 journal.flush()                  将剩余日志写入 run_events，再持久化运行状态
-                    2.4.2 publish_end()                    通知响应侧结束 SSE，随后释放生产者租约
+    1.  get_stream_bridge() → get_run_manager()    取得 Redis 流通道和运行管理器，按用户与 thread 限定幂等键
+    2.  start_run() → start_run_reporting_reuse()    创建或复用 run，返回 record
+        2.1 RunContext    读取 config.yaml 和 app.state，组装运行上下文
+        2.2 assemble_lead_agent    取得 LangGraph 图组装函数
+        2.3 graph_input    规范化普通输入，恢复中断时改用 Command(resume=...)
+        2.4 config    合并 body、app.state、thread_id 等运行配置
+        2.5 goal_thread_lock(thread_id)    串行处理同一 thread 的准入请求
+            2.5.1 补录历史消息    run_events 为空但 checkpoint 有消息时补录
+            2.5.2 admission_run_id    生成本次准入的候选 ID
+            2.5.3 start_producer_lease()    尝试登记 Redis 生产者租约
+            2.5.4 admit_run()    创建或复用 record，幂等命中只走 3.A，不再启动 worker
+            2.5.5 run_after_metadata(record)    只为新 run 创建 worker 协程
+            2.5.6 asyncio.create_task(worker)    把 worker 交给 Gateway 事件循环，3.A 与 3.B 通过同一个 Redis Stream 交接
+        2.6 return record    start_run 将新建或复用的记录交回 stream_run
+    3.A StreamingResponse → sse_consumer() → bridge.subscribe(run_id)    响应侧订阅 run_id 对应的流，把普通事件用 format_sse() 编码后发给客户端，收到 END_SENTINEL 后发送 SSE end 并结束响应
+    3.B run_after_metadata(record)    事件循环执行 2.5.6 调度的 worker，仅新建 run 时有这一侧
+        3.1 _ensure_thread_metadata()    异步获取线程元数据
+        3.2 record.abort_event.wait()    监听取消信号
+        3.3 asyncio.wait(...)    以先完成者为准，最多等待 5 秒
+        3.4 run_agent()    执行图并管理本次 run 的收尾
+            1. RunJournal(...)    维护本次运行日志
+            2. pending → running    等待同一会话中正在收尾的旧 run 完成，再切换状态
+            3. bridge.publish(run_id, "metadata", ...)    把 run_id 和 thread_id 写入 3.A 订阅的流
+            4. 组装 agent    在线程池中组装 agent，绑定 journal 回调
+            5. _stream_once() → agent.astream()    执行一轮图，通过 bridge.publish() 逐条发送事件，最后关闭图流
+            6. detect_pending_pause()    可继续时在同一个 run 内循环；等待审批则结束本次 run，后续由新请求恢复
+            7. asyncio.create_task(finalize())    journal.flush() 刷新日志，持久化状态后由 publish_end() 通知 3.A 结束，然后释放租约
+            8. _drain_run_finalization()    等待已调度的收尾任务完成
 ```
 
 ## 2. 主流程
 
-```text
+```python
 Gateway 收到 POST /api/threads/{thread_id}/runs/stream
 
 @router.post("/{thread_id}/runs/stream")

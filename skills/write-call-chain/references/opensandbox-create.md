@@ -1,54 +1,68 @@
 # OpenSandbox 创建沙箱
 
-以下示例按 OpenSandbox 提交 `6e6af7f01` 追读。假设使用 Linux Docker、bridge 网络、execd 作为 PID 1，未启用 egress forward。容器内启动过程按同版本的 execd 源码展开。
+假设使用 Linux Docker、bridge 网络、execd 作为 PID 1，未启用 egress forward。容器内启动过程按同版本的 execd 源码展开。
 
 ## 1. 调用链
 
-```text
-1. POST /v1/sandboxes                                                            用户请求创建沙箱
-    1.1 HTTP 中间件 → CreateSandboxRequest                                       处理请求并解析、校验请求体
-    1.2 lifecycle.create_sandbox()                                               进入沙箱生命周期路由
-        1.2.1 校验请求，解析镜像                                                 确认创建参数和镜像来源
-        1.2.2 DockerSandboxService.create_sandbox()                              交给 Docker 后端创建沙箱
-            1.  校验 Docker 参数                                                 换算资源限制，等网络检查完成
-            2.  _prepare_creation_context()                                      生成沙箱 ID、创建时间和过期时间
-            3.  future = loop.create_future()                                    让请求协程接收工作线程的结果或异常
-            4.  Thread(target=_run).start()                                      启动 Docker 工作线程，与请求协程并发执行
-                4.1 _validate_volumes()                                          检查挂载目录和 Docker 卷
-                4.2 _provision_sandbox()                                         准备运行环境，创建并启动主容器
-                    4.2.1 _build_labels_and_env()                                生成容器标签和环境变量
-                    4.2.2 _resolve_image_auth() → _ensure_image_available()      解析镜像认证信息，确保镜像可用
-                    4.2.3 allocate_port_bindings()                               预留宿主机端口
-                    4.2.4 _create_and_start_container()                          创建并启动容器，端口冲突时可换端口重试
-                        1.  api.create_container()                               创建主容器，此时尚未启动
-                        2.  _prepare_sandbox_runtime()                           在主容器启动前注入运行时
-                            2.1 _copy_execd_to_container()                       准备并复制 execd 归档
-                                2.1.1 _fetch_execd_archive()                     按目标平台获取 execd 的 tar 包
-                                    1.  查平台缓存                               未命中时加锁再查，命中则直接返回
-                                    2.  containers.create()                      仍未命中时创建临时容器
-                                    3.  start() → reload()                       启动临时容器并刷新状态
-                                    4.  get_archive() → finally 尝试 remove()    提取归档，离开时尝试删除临时容器
-                                    5.  缓存并返回 execd 的 tar 包               将归档交还复制步骤
-                                2.1.2 put_archive()                              把归档写入主容器
-                            2.2 _install_bootstrap_script()                      安装启动脚本，复制其余运行时文件
-                        3.  container.start()                                    启动主容器，不等待 execd 标记就绪
-                            3.1 bootstrap.sh → execd --init                      在主容器内启动 execd
-                                3.1.1 server.Serve(listener)                     在 44772 端口提供 HTTP 服务
-                                3.1.2 startup() → sleep infinity → MarkReady()   启动业务进程并标记就绪
-                    4.2.5 finally release_port_bindings()                        无论成功或失败，都释放端口预留记录
-                    4.2.6 _schedule_expiration()                                 若有过期时间，安排 Timer 到期执行 _expire_sandbox()
-                    4.2.7 return CreateSandboxResponse                           把沙箱创建结果返回工作线程
-                4.3 loop.call_soon_threadsafe(...)                               将结果或异常回调提交给事件循环
-            5.  await future                                                     请求协程等待事件循环写入结果或异常后恢复
-
-    1.3 FastAPI 返回响应                                                         根据路由结果生成 HTTP 响应
-        1.3.1 成功 → HTTP 202                                                    将创建结果序列化为 JSON
-        1.3.2 失败 → 按异常返回对应状态码                                        例如临时容器启动失败返回 HTTP 503
+```python
+1. POST /v1/sandboxes    用户请求创建沙箱，本例使用 Docker bridge 网络
+    1.1 HTTP Middleware → CreateSandboxRequest    处理请求，解析并校验请求体
+    1.2 lifecycle.create_sandbox()    进入沙箱生命周期路由
+        1.2.1 resolve_sandbox_image_from_request()    校验业务参数，解析沙箱镜像来源
+        1.2.2 DockerSandboxService.create_sandbox()    进入 Docker 后端的沙箱创建逻辑
+            1. 参数校验    检查镜像、启动命令、超时、资源限制和网络配置
+            2. _prepare_creation_context()    生成 sandbox_id、创建时间和过期时间
+            3. future = loop.create_future()    用于接收工作线程返回的结果或异常
+            4. Thread(target=_run).start()    启动独立工作线程，两侧通过 future 交接
+                4.A await future    请求协程挂起，FastAPI 事件循环继续处理其他请求
+                # except ValueError as e:    将工作线程回传的参数错误转换为 HTTP 400
+                4.B _run()    Docker 工作线程执行同步的容器创建操作
+                    4.B.1 _validate_volumes()    检查挂载目录和 Docker Volume，必要时创建托管卷
+                    4.B.2 _provision_sandbox()    准备运行环境，创建并启动沙箱容器
+                        1. _build_labels_and_env()    构建 Docker 容器标签和环境变量
+                        2. _resolve_image_auth() → _ensure_image_available()    解析镜像认证信息，必要时拉取镜像
+                        3. _prepare_ossfs_mounts()    准备 OSSFS 挂载并登记引用计数，本例无挂载卷
+                        4. allocate_port_bindings()    为容器端口 44772 和 8080 预留宿主机端口
+                        5. _create_and_start_container()    创建主容器，注入运行时并启动容器
+                            5.1 api.create_host_config() → api.create_container()    构建容器配置并创建主容器，此时尚未启动
+                            5.2 _prepare_sandbox_runtime()    在主容器启动前注入 OpenSandbox 运行时
+                                5.2.1 _copy_execd_to_container()    获取 execd 归档并复制到主容器
+                                    1. _fetch_execd_archive()    获取与目标平台匹配的 execd tar 包
+                                        1.1 查平台缓存    缓存命中直接返回，未命中则加锁再次检查，避免并发重复初始化
+                                        1.2 containers.create()    使用 execd 镜像创建临时容器
+                                        1.3 cleanup.callback(...)    立即向 ExitStack 登记删除回调，防止后续操作失败导致容器泄漏
+                                        1.4 start() → reload()    启动临时容器并刷新状态
+                                        # except DockerException as exc:    临时容器创建或启动失败返回 503，已登记的清理回调仍会执行
+                                        1.5 get_archive() → 写入缓存    提取 execd、启动脚本及辅助程序，供后续沙箱复用
+                                        # except DockerException as exc:    必需文件提取失败返回 500，避免启动运行时不完整的沙箱
+                                        1.6 退出 ExitStack    无论正常返回还是抛出错误，都执行已登记的清理回调
+                                            1.6.1 _remove_execd_cache_container()    清理用于提取运行时文件的临时容器
+                                                1. remove(force=True)    强制删除临时容器
+                                                # except DockerException as exc:    清理失败仅记录警告，避免覆盖原始错误或破坏正常返回
+                                    2. put_archive()    将 execd 归档解压到主容器的 /opt/opensandbox 目录
+                                    # except DockerException as exc:    注入失败返回 500，交由外层回滚已创建的主容器
+                                5.2.2 _install_bootstrap_script()    将 bootstrap.sh 启动脚本复制到主容器
+                                5.2.3 复制辅助程序    注入可用的 bwrap、session-gate 和 launcher
+                            5.3 container.start()    启动主容器，不等待 execd 标记就绪
+                                5.3.1 bootstrap.sh → execd --init    execd 成为 PID 1，负责子进程管理和信号转发
+                                    1. server.Serve(listener)    在独立 goroutine 中监听 44772 端口，提供命令执行和文件操作服务
+                                    2. startup() → sleep infinity → MarkReady()    启动用户指定的业务进程并标记就绪
+                            # except Exception as exc:    5.1～5.3 失败时通过容器对象或容器 ID 强制删除主容器，清理失败仅记录警告，保留原始错误
+                        # except Exception as exc:    端口发布冲突时释放旧预留并重新分配端口，最多尝试 3 次，其他错误直接向上抛出
+                        # except Exception:    创建最终失败时回滚已创建的 sidecar、OSSFS 挂载和托管卷，防止资源泄漏
+                        # finally:    调用 release_port_bindings() 释放 Server 内存中的端口预留，启动成功后由 Docker 实际持有端口映射
+                        6. _schedule_expiration()    若设置过期时间，则注册独立定时器，到期自动回收沙箱
+                        7. return CreateSandboxResponse    构造包含沙箱 ID、运行状态、创建时间和过期时间的响应对象
+                    4.B.3 loop.call_soon_threadsafe(future.set_result, result)    通知事件循环将创建结果写入 future
+                    # except BaseException as exc:    4.B.1～4.B.3 失败时兜底清理本次新建的托管卷，即使清理失败也通过 future.set_exception 回传原始错误
+            5. future 完成    请求协程恢复执行，取得创建结果或抛出错误
+        1.2.3 schedule_lifecycle_history_create()    启用生命周期历史记录时，安排后台记录创建事件
+    1.3 FastAPI 返回响应    成功返回 HTTP 202，失败由对应的错误处理器统一生成响应
 ```
 
 ## 2. 主流程
 
-```text
+```python
 POST /v1/sandboxes
 {
     "image": {"uri": "ubuntu:24.04"},
@@ -57,180 +71,98 @@ POST /v1/sandboxes
     "resourceLimits": {"cpu": "1", "memory": "512Mi"}
 }
 
-1. 请求进入 FastAPI
-   1.1 HttpMetricsMiddleware 开始计时
-       启用 ConcurrencyLimitMiddleware 时，名额已满直接返回 503，否则占用一个名额
-   1.2 RequestIdMiddleware 取出或生成 request_id，经过 tracing 和 CORS
-       启用 API Key 认证时，AuthMiddleware 检查密钥，缺失或无效时返回 401
-   1.3 FastAPI 匹配到 /v1 前缀下的 @router.post("/sandboxes")
-       请求体解析为 CreateSandboxRequest，校验失败返回 400
-
-2. 进入 lifecycle.create_sandbox()
-
-   @router.post("/sandboxes", status_code=202)
-   async def create_sandbox(request: CreateSandboxRequest, x_request_id):
-
-       2.1 校验 extensions 和续期策略，规范化网络策略
-       2.2 request = await resolve_sandbox_image_from_request(request)
-           本次直接传了 image，没有 snapshotId，原样返回
-       2.3 return await sandbox_service.create_sandbox(request)
-           # lifecycle 模块加载时 create_sandbox_service() 按 runtime.type="docker" 选中 DockerSandboxService
-
-           1. 检查 Docker 能否处理请求的生命周期策略和 poolRef，再次解析镜像时仍返回原请求
-              校验 entrypoint、metadata、平台、超时和网络策略等
-              resource_limits = self._prepare_resource_limits(request) → _resolve_resource_limits(...)
-                  mem_limit = 536870912
-                  nano_cpus = 1000000000
-
-           2. 校验挂载卷定义
-              await asyncio.to_thread(self._validate_network_exists) 在线程池检查网络，等它完成
-                  内置 bridge 直接通过
-              sandbox_env, egress_env = split_egress_env(request.env)
-
-           3. sandbox_id, created_at, expires_at = self._prepare_creation_context(request)
-              3.1 sandbox_id = self.generate_sandbox_id() 生成 UUID
-              3.2 created_at = datetime.now(timezone.utc)
-              3.3 expires_at = created_at + 3600 秒
-
-           4. loop = asyncio.get_running_loop()
-              future = loop.create_future() 让请求协程接收工作线程的结果
-
-           5. Thread(target=_run, daemon=True).start() 启动 Docker 工作线程
-              从这里开始 5.A 和 5.B 并发推进，通过 future 交接
-
-              5.A FastAPI 事件循环中的请求协程
-                  return await future 等事件循环把结果或异常写进 future
-
-              5.B Docker 工作线程执行 _run()
-                  auto_created_volumes = []
-                  try:
-                      5.1 pvc_inspect_cache, auto_created_volumes = self._validate_volumes(request)
-                          本次没传挂载卷，返回 {}, []
-
-                      5.2 result = self._provision_sandbox(sandbox_id, request, ...)
-                          1. labels, environment = self._build_labels_and_env(...)
-                             把 sandbox_id 和过期时间写入 labels，合并环境变量
-                             environment.append("EXECD_INIT=1")
-                             environment.append(f"OPENSANDBOX_ID={sandbox_id}")
-                             调用方再把 created_at 写入 labels
-
-                          2. image_uri, auth_config = self._resolve_image_auth(request, sandbox_id)
-                             self._ensure_image_available("ubuntu:24.04", ...)
-                                 if 本地不存在镜像或镜像平台不匹配: self._pull_image(...)
-                                 else: 复用本地镜像
-
-                          3. 本次没传 networkPolicy，也没启用 forward，跳过 egress sidecar
-                             try:
-                                 准备挂载映射，把资源限制和 bridge 网络写进 host_config_kwargs
-                                 port_bindings = allocate_port_bindings(["44772", "8080"], ...)
-                                     为两个容器端口分别挑宿主机端口，用 socket.bind() 探测
-                                     加锁登记到 _RESERVED_HOST_PORTS，避免本进程重复分配
-                                 把映射写进 host_config_kwargs 和 labels
-
-                                 for attempt in range(MAX_PORT_PUBLISH_ATTEMPTS): 最多尝试 3 次
-                                     try:
-                                         created_container = self._create_and_start_container(...)
-                                             1. host_config = docker_client.api.create_host_config(...)
-                                                try:
-                                                    response = docker_client.api.create_container(
-                                                        image="ubuntu:24.04",
-                                                        entrypoint=["/opt/opensandbox/bootstrap.sh"],
-                                                        command=["sleep", "infinity"],
-                                                        host_config=host_config, ...
-                                                    ) 创建主容器，暂不启动
-                                                    container = docker_client.containers.get(response["Id"])
-                                                    runtime_platform = self._resolve_platform_for_container(...)
-
-                                                    1.1 self._prepare_sandbox_runtime(container, sandbox_id, runtime_platform)
-                                                        self._copy_execd_to_container(container, ...)
-                                                            archive = self._fetch_execd_archive(platform)
-                                                                cache_key = self._normalize_platform_key(platform)
-                                                                if 平台缓存命中: return 缓存的 execd 包
-                                                                with self._execd_archive_lock:
-                                                                    if 等锁期间其他线程已填好缓存: return 缓存的 execd 包
-                                                                    try:
-                                                                        确保本地有匹配平台的 execd 镜像
-                                                                        temp = docker_client.containers.create(image=self.execd_image, ...)
-                                                                        temp.start() 启动提取文件用的临时容器
-                                                                        temp.reload() 刷新临时容器状态
-                                                                    except DockerException:
-                                                                        raise HTTPException(503, ...) 还没进入下面的清理范围
-
-                                                                    try:
-                                                                        stream, _ = temp.get_archive("/execd")
-                                                                        data = b"".join(stream)
-                                                                        从同一临时容器读取并缓存 bootstrap.sh 和可用的辅助程序
-                                                                    except DockerException:
-                                                                        raise HTTPException(500, ...)
-                                                                    finally:
-                                                                        尝试 temp.remove(force=True) 删除临时容器
-
-                                                                    self._execd_archive_cache[cache_key] = data
-                                                                    return data
-
-                                                            self._ensure_directory(container, "/opt/opensandbox", ...)
-                                                            container.put_archive(path="/opt/opensandbox", data=archive)
-                                                            将 execd 解压到尚未启动的主容器
-                                                        self._install_bootstrap_script(...) 复制缓存的 bootstrap.sh
-                                                        再复制可用的 bwrap、session gate 和 launcher
-
-                                                    1.2 container.start() 启动主容器，两边从这里独立推进
-
-                                                        1.2.A 主容器执行 /opt/opensandbox/bootstrap.sh sleep infinity
-                                                              exec "$EXECD" --init -- "$@" 由 execd 接替脚本成为 PID 1
-                                                              main() → run(...) → runtime.PrepareInitMode(...)
-                                                                  启动子进程回收和信号转发，返回 startInitEntrypoint
-                                                              runHTTPServer(...) 先监听 :44772
-                                                                  serveHTTPUntilShutdown(...) 调度 HTTP 服务
-                                                                      1.A goroutine 执行 server.Serve(listener)
-                                                                      1.B startup() → startLifecycle(...)
-                                                                         startInitEntrypoint(flag.Args()) → launchUserEntrypoint(...)
-                                                                             launchEntrypoint(...) 启动 sleep infinity
-                                                                             另起 goroutine 等用户进程退出
-                                                                         initManager.MarkReady()
-
-                                                        1.2.B Docker 工作线程等 container.start() 返回
-                                                              return container 这里不等 execd 的 MarkReady()
-
-                                                except Exception:
-                                                    尝试删除已创建的主容器
-                                                    if 已是 HTTPException: raise
-                                                    将其他异常转成对应的 HTTP 错误并抛出
-                                         break 创建成功，结束重试
-                                     except Exception:
-                                         if 端口冲突且还有重试次数:
-                                             释放旧预留，重新分配端口，更新端口映射和 labels
-                                             continue
-                                         raise
-                             except Exception:
-                                 清理已准备的 sidecar、挂载和托管卷，继续抛出异常
-                             finally:
-                                 release_port_bindings(...) 清除 Server 内存中的端口预留
-                                 # 启动成功后由 Docker 持有端口映射
-
-                          4. status_info = SandboxStatus(state="Running", reason="CONTAINER_RUNNING", ...)
-                             if expires_at is not None:
-                                 self._schedule_expiration(sandbox_id, expires_at)
-                                     将定时器和过期时间登记到当前 sandbox_id
-                                     timer.start() 独立线程等到过期，请求不等它
-                                         _expire_sandbox(...) 重新核对过期时间
-                                         if 已续期: 按新的过期时间重新定时，return
-                                         尝试停止并删除主容器，成功后清理过期记录和关联资源
-
-                          5. return CreateSandboxResponse(id=sandbox_id, status=status_info, expiresAt=expires_at, ...)
-
-                      5.3 loop.call_soon_threadsafe(future.set_result, result) 把成功回调交给事件循环
-                  except BaseException as exc:
-                      尝试清理创建过程中产生的托管卷
-                      loop.call_soon_threadsafe(future.set_exception, exc) 把异常回调交给事件循环
-
-           6. 事件循环执行回调，5.A 的 await future 恢复
-              if 拿到结果: return CreateSandboxResponse
-              if 收到 ValueError: 转成 HTTP 400
-              其余异常继续向上抛
-
-3. FastAPI 处理路由返回的结果
-   3.1 if 创建成功: 将 CreateSandboxResponse 序列化为 JSON，返回 HTTP 202
-       if 收到 HTTPException: sandbox_http_exception_handler() 保留状态码，统一返回 code 和 message
-   3.2 中间件写回 X-Request-ID，按需补上 Date，发送响应后释放占用的并发名额、记录耗时
+1. POST /v1/sandboxes    用户请求创建沙箱，本例使用 Docker bridge 网络
+    1.1 HTTP Middleware → CreateSandboxRequest    处理请求，解析并校验请求体
+        1.1.1 HttpMetricsMiddleware → ConcurrencyLimitMiddleware    记录耗时；启用并发限制时，名额已满返回 503
+        1.1.2 RequestIdMiddleware → AuthMiddleware    获取请求 ID，经过 tracing 和 CORS；启用认证时拒绝无效密钥
+        1.1.3 CreateSandboxRequest    匹配 /v1 下的 POST /sandboxes，解析请求体，校验失败返回 400
+    1.2 lifecycle.create_sandbox()    进入沙箱生命周期路由
+        validate_extensions() → validate_renew_policy_conflict() → normalize_network_policy_actions()    检查扩展和续期策略，规范化网络策略
+        1.2.1 if not (request.template_id or "").strip(): request = await resolve_sandbox_image_from_request(request)    本次直接指定 ubuntu:24.04，无需从快照解析镜像
+        1.2.2 response = await sandbox_service.create_sandbox(request)    本例进入 DockerSandboxService.create_sandbox()，成功后回到 1.2.3
+            1. 参数校验    检查镜像、启动命令、超时、资源限制和网络配置
+                1.1 检查 lifecycle、poolRef，再次解析镜像，校验 entrypoint、metadata、平台、超时和网络策略
+                1.2 resource_limits = self._prepare_resource_limits(request)    512Mi 对应 536870912 字节，1 CPU 对应 1000000000 NanoCPUs
+                1.3 self._validate_volume_definitions(request)    检查挂载定义，与工作线程中的实际卷检查分开
+                1.4 await asyncio.to_thread(self._validate_network_exists)    在线程池检查网络，本例内置 bridge 直接通过
+                1.5 sandbox_env, egress_env = split_egress_env(request.env)    分离主容器与 sidecar 的环境变量
+                # except ValueError as e:    环境变量无法拆分时返回 HTTP 400，此时工作线程尚未启动
+            2. sandbox_id, created_at, expires_at = self._prepare_creation_context(request)    确定容器标签与定时器共用的数据
+                2.1 sandbox_id = self.generate_sandbox_id()    为本次创建生成 UUID
+                2.2 created_at = datetime.now(timezone.utc)    记录创建时间
+                2.3 expires_at = created_at + timedelta(seconds=3600)    按请求的 timeout 计算截止时间
+            3. loop = asyncio.get_running_loop(); future = loop.create_future()    请求和工作线程共用这个 future
+            4. Thread(target=_run, daemon=True).start()    从这里开始 4.A 与 4.B 并发推进
+                4.A return await future    挂起请求协程，事件循环仍可处理其他请求
+                # except ValueError as e:    将工作线程回传的参数错误转换为 HTTP 400
+                4.B _run()    Docker 工作线程执行同步的容器创建操作
+                    auto_created_volumes = []    只跟踪本次新建的托管卷
+                    4.B.1 pvc_inspect_cache, auto_created_volumes = self._validate_volumes(request)    本例没有挂载卷，返回 {}, []
+                    4.B.2 result = self._provision_sandbox(sandbox_id, request, ...)    在工作线程中准备并启动容器
+                        1. labels, environment = self._build_labels_and_env(...)    构造容器标签与环境变量
+                            environment.append("EXECD_INIT=1")    让启动脚本进入 init 模式
+                            environment.append(f"OPENSANDBOX_ID={sandbox_id}")    将沙箱 ID 交给容器进程
+                            labels 记录 sandbox_id、created_at 和 expires_at，供后续查询和恢复定时器
+                        2. image_uri, auth_config = self._resolve_image_auth(...) → self._ensure_image_available(...)    确保 ubuntu:24.04 可用
+                            if 本地缺少镜像或平台不匹配: self._pull_image(...)    否则复用本地镜像
+                        3. ossfs_mount_keys = self._prepare_ossfs_mounts(request.volumes)    本例没有要登记的挂载
+                            本例无 networkPolicy，也未启用 forward，不创建 egress sidecar
+                            将挂载映射、资源限制和 bridge 网络写入 host_config_kwargs
+                        4. port_bindings = allocate_port_bindings(["44772", "8080"], ...)    分别预留两个宿主机端口
+                            socket.bind(...)    探测候选端口，加锁登记到 _RESERVED_HOST_PORTS
+                            将宿主机端口写入 host_config_kwargs 和 labels
+                        for attempt in range(MAX_PORT_PUBLISH_ATTEMPTS):    最多尝试 3 次，仅端口发布冲突时重试
+                        5. created_container = self._create_and_start_container(...)    每次尝试创建并启动主容器，成功即退出重试循环
+                            5.1 host_config = api.create_host_config(...) → response = api.create_container(...)    先创建主容器，暂不启动
+                                image="ubuntu:24.04", entrypoint=["/opt/opensandbox/bootstrap.sh"], command=["sleep", "infinity"]
+                                container = docker_client.containers.get(response["Id"])    取得未启动的主容器
+                                runtime_platform = self._resolve_platform_for_container(...)    确定要注入的运行时平台
+                            5.2 self._prepare_sandbox_runtime(container, sandbox_id, runtime_platform)    在启动前注入运行时
+                                5.2.1 self._copy_execd_to_container(container, ...)    准备目标目录和归档
+                                    1. archive = self._fetch_execd_archive(platform)    本例展开缓存未命中的路径
+                                        1.1 查平台缓存    缓存命中直接返回，未命中则加锁再次检查，避免并发重复初始化
+                                            cache_key = self._normalize_platform_key(platform)    不同平台使用不同的归档
+                                            if cache_key in self._execd_archive_cache: return 缓存归档    直接回到外层复制步骤，不创建临时容器
+                                            with self._execd_archive_lock, ExitStack() as cleanup:    再查一次缓存，仍未命中才执行 1.2～1.5
+                                        1.2 temp = docker_client.containers.create(image=self.execd_image, ...)    从匹配平台的 execd 镜像创建临时容器
+                                        1.3 cleanup.callback(self._remove_execd_cache_container, temp)    先登记删除回调，再尝试启动
+                                        1.4 temp.start() → temp.reload()    启动并刷新临时容器状态
+                                        # except DockerException as exc:    临时容器创建或启动失败返回 503，已登记的清理回调仍会执行
+                                        1.5 get_archive() → 写入缓存    提取 execd、启动脚本及辅助程序，供后续沙箱复用
+                                            stream, _ = temp.get_archive("/execd")    从临时容器读取归档
+                                            data = b"".join(stream)    读取启动脚本和可选辅助程序后，按平台缓存归档
+                                            return data    返回前先执行 1.6
+                                        # except DockerException as exc:    必需文件提取失败返回 500，避免启动运行时不完整的沙箱
+                                        1.6 退出 ExitStack    正常返回或异常退出时，执行已登记的清理回调
+                                            1.6.1 self._remove_execd_cache_container(temp)    回收临时容器，不触碰主容器
+                                                1. temp.remove(force=True)    强制删除提取归档用的容器
+                                                # except DockerException as exc:    清理失败仅记录警告，避免覆盖原始错误或破坏正常返回
+                                    2. container.put_archive(path="/opt/opensandbox", data=archive)    确保目标目录存在后，将归档解压到主容器
+                                    # except DockerException as exc:    注入失败返回 500，交由外层回滚已创建的主容器
+                                5.2.2 _install_bootstrap_script()    将 bootstrap.sh 启动脚本复制到主容器
+                                5.2.3 复制辅助程序    注入可用的 bwrap、session-gate 和 launcher
+                            5.3 container.start()    Docker 返回后工作线程即可继续，不等待容器内的启动流程完成
+                                5.3.1 bootstrap.sh → exec "$EXECD" --init -- "$@"    execd 接替启动脚本成为 PID 1
+                                    runtime.PrepareInitMode(...)    启动子进程回收和信号转发
+                                    runHTTPServer(...) → serveHTTPUntilShutdown(...)    监听 :44772，调度服务与启动回调，二者不互等
+                                    1. server.Serve(listener)    在独立 goroutine 中监听 44772 端口，提供命令执行和文件操作服务
+                                    2. startup() → sleep infinity → MarkReady()    启动用户指定的业务进程并标记就绪
+                                        startInitEntrypoint(...) → launchUserEntrypoint(...) → launchEntrypoint(...)    启动 sleep infinity，另起 goroutine 等待退出
+                                        initManager.MarkReady()    标记 execd 就绪，Docker 工作线程不等待这个信号
+                            # except Exception as exc:    5.1～5.3 失败时通过容器对象或容器 ID 强制删除主容器，清理失败仅记录警告，保留原始错误
+                        # except Exception as exc:    端口发布冲突时释放旧预留并重新分配端口，最多尝试 3 次，其他错误直接向上抛出
+                        # except Exception:    创建最终失败时回滚已创建的 sidecar、OSSFS 挂载和托管卷，防止资源泄漏
+                        # finally:    调用 release_port_bindings() 释放 Server 内存中的端口预留，启动成功后由 Docker 实际持有端口映射
+                        6. if expires_at is not None: self._schedule_expiration(sandbox_id, expires_at)    本例设置了 3600 秒超时
+                            timer.start()    登记过期时间并启动独立定时器，创建请求不等待到期
+                            _expire_sandbox(...)    到期后复核，已续期则重新定时；否则尝试停止并删除容器，成功后清理关联资源
+                        7. return CreateSandboxResponse(id=sandbox_id, status=status_info, expiresAt=expires_at, ...)    返回 Running 状态和过期时间
+                    4.B.3 loop.call_soon_threadsafe(future.set_result, result)    通知事件循环将创建结果写入 future
+                    # except BaseException as exc:    4.B.1～4.B.3 失败时兜底清理本次新建的托管卷，即使清理失败也通过 future.set_exception 回传原始错误
+            5. future 完成    事件循环执行回调，4.A 恢复；成功则返回 result，失败则抛出异常
+        1.2.3 schedule_lifecycle_history_create(background_tasks, request, response)    仅成功路径到达这里，按配置安排后台记录，再返回 response
+    1.3 FastAPI 返回响应    成功返回 HTTP 202，失败由对应的错误处理器统一生成响应
+        if 创建成功: return HTTP 202    把 CreateSandboxResponse 序列化为 JSON
+        sandbox_http_exception_handler()    收到 HTTPException 时保留状态码，统一返回 code 和 message
+        中间件写回 X-Request-ID，按需补上 Date，释放并发名额并记录耗时
 ```
